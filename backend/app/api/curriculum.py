@@ -1,4 +1,4 @@
-"""V1.5 + V1.6 课程库、学期总课时耦合、本学期班级选课、多班指定合班与教师负荷统计 API。"""
+"""V1.5 + V1.6 + V2.1 课程库、组织树分级联动、点击详情编辑、课程班级自动合班耦合与学期结转 API。"""
 from collections import defaultdict
 from typing import List, Optional
 
@@ -6,11 +6,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.core.week_mask import build_week_mask, fit_week_mask_to_hours, mask_to_label, mask_to_weeks, weeks_to_mask
 from app.auth.security import get_optional_current_user
+from app.core.week_mask import build_week_mask, fit_week_mask_to_hours, mask_to_label, mask_to_weeks, weeks_to_mask
 from app.db.session import get_db
-from app.org.rbac import assert_org_subtree_access
 from app.models import CohortWeekPlan, Course, OrgNode, Semester, StudentCohort, SysUser, TeachingTask
+from app.org.rbac import assert_org_subtree_access
 
 router = APIRouter(prefix="/curriculum", tags=["curriculum-and-tasks"])
 
@@ -22,8 +22,19 @@ class CourseCreateIn(BaseModel):
     course_category: str = "THEORY"
     required_room_type: str = "NORMAL"
     default_weekly_sessions: int = 2
-    default_total_hours: int = 32  # V1.6 默认学期总学时
+    default_total_hours: int = 32
     allow_combined: bool = True
+
+
+class CourseUpdateIn(BaseModel):
+    owner_org_id: Optional[int] = None
+    course_code: Optional[str] = None
+    course_name: Optional[str] = None
+    course_category: Optional[str] = None
+    required_room_type: Optional[str] = None
+    default_weekly_sessions: Optional[int] = None
+    default_total_hours: Optional[int] = None
+    allow_combined: Optional[bool] = None
 
 
 class TeachingTaskCreateIn(BaseModel):
@@ -37,8 +48,8 @@ class TeachingTaskCreateIn(BaseModel):
     teacher_id: int
     cohort_ids: List[int] = Field(min_length=1)
     weekly_sessions: Optional[int] = None
-    total_hours: Optional[int] = None  # V1.6 学期总学时（自动结合周历推算精确周次）
-    prefer_consecutive: bool = False  # V1.6 实验/上机连堂偏好
+    total_hours: Optional[int] = None
+    prefer_consecutive: bool = False
     week_type: int = 0
     start_week: int = 1
     end_week: int = 18
@@ -46,10 +57,56 @@ class TeachingTaskCreateIn(BaseModel):
     required_env_tags: List[str] = Field(default_factory=list)
 
 
+class TeachingTaskUpdateIn(BaseModel):
+    teacher_id: Optional[int] = None
+    cohort_ids: Optional[List[int]] = None
+    required_room_type: Optional[str] = None
+    weekly_sessions: Optional[int] = None
+    total_hours: Optional[int] = None
+    prefer_consecutive: Optional[bool] = None
+    start_week: Optional[int] = None
+    end_week: Optional[int] = None
+
+
 class MergeTasksIn(BaseModel):
     task_ids: List[int] = Field(min_length=2)
     teacher_id: Optional[int] = None
     required_room_type: Optional[str] = None
+
+
+class CloneSemesterTasksIn(BaseModel):
+    source_semester_id: int
+    target_semester_id: int
+
+
+def _build_org_helpers(db: Session):
+    nodes = db.query(OrgNode).all()
+    node_map = {n.id: n for n in nodes}
+
+    def full_label(org_id: Optional[int]) -> str:
+        if not org_id or org_id not in node_map:
+            return "-"
+        parts = []
+        cur = node_map.get(org_id)
+        seen = set()
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
+            parts.append(cur.node_name)
+            cur = node_map.get(cur.parent_id) if cur.parent_id else None
+        parts.reverse()
+        # 若超过 2 层，去掉最顶层“总校/学校”以保持列表紧凑，仅显示 院/系/专业
+        if len(parts) >= 3:
+            return " / ".join(parts[1:])
+        return " / ".join(parts)
+
+    def subtree_ids(root_org_id: int) -> set[int]:
+        root = node_map.get(root_org_id)
+        if root is None:
+            return {root_org_id}
+        prefix = root.tree_path
+        return {n.id for n in nodes if n.tree_path.startswith(prefix)}
+
+    return node_map, full_label, subtree_ids
 
 
 def _get_union_blocked_mask(db: Session, semester_id: int, cohort_ids: List[int]) -> int:
@@ -67,26 +124,96 @@ def _get_union_blocked_mask(db: Session, semester_id: int, cohort_ids: List[int]
     return weeks_to_mask([r.week_no for r in rows])
 
 
+def _serialize_course(c: Course, full_label) -> dict:
+    return {
+        "id": c.id,
+        "owner_org_id": c.owner_org_id,
+        "org_path_label": full_label(c.owner_org_id),
+        "course_code": c.course_code,
+        "course_name": c.course_name,
+        "course_category": c.course_category,
+        "required_room_type": c.required_room_type,
+        "default_weekly_sessions": c.default_weekly_sessions,
+        "default_total_hours": int(getattr(c, "default_total_hours", 32) or 32),
+        "allow_combined": c.allow_combined,
+    }
+
+
+def _serialize_task(t: TeachingTask, teacher_map: dict, cohort_map: dict, full_label) -> dict:
+    cids = list(t.cohort_ids or [])
+    c_names = [cohort_map[cid].cohort_name for cid in cids if cid in cohort_map]
+    teacher = teacher_map.get(t.teacher_id)
+    eff_mask = t.week_mask if t.week_mask is not None else build_week_mask(t.start_week, t.end_week, t.week_type)
+    eff_weeks = len(mask_to_weeks(eff_mask))
+    planned_actual_hours = eff_weeks * int(t.weekly_sessions or 1) * 2
+    target_hours = getattr(t, "total_hours", None)
+    return {
+        "id": t.id,
+        "semester_id": t.semester_id,
+        "org_node_id": t.org_node_id,
+        "org_path_label": full_label(t.org_node_id),
+        "course_id": t.course_id,
+        "course_code": t.course_code,
+        "course_name": t.course_name,
+        "course_category": t.course_category,
+        "required_room_type": t.required_room_type,
+        "teacher_id": t.teacher_id,
+        "teacher_name": teacher.real_name if teacher else f"教师#{t.teacher_id}",
+        "cohort_ids": cids,
+        "cohort_names": c_names,
+        "is_combined": len(cids) >= 2,
+        "weekly_sessions": t.weekly_sessions,
+        "total_hours": target_hours,
+        "planned_actual_hours": planned_actual_hours,
+        "hours_sufficient": (target_hours is None) or (planned_actual_hours >= target_hours),
+        "effective_weeks_label": mask_to_label(eff_mask),
+        "prefer_consecutive": bool(getattr(t, "prefer_consecutive", False)),
+        "week_type": t.week_type,
+        "start_week": t.start_week,
+        "end_week": t.end_week,
+        "total_students": t.total_students,
+        "is_locked": t.is_locked,
+    }
+
+
 @router.get("/courses")
-def list_courses(owner_org_id: Optional[int] = Query(None), db: Session = Depends(get_db)):
+def list_courses(
+    owner_org_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """V2.1.2 支持按组织架构子树分级筛选；若老库 course 表为空则自动从已有教学任务同步生成课程库。"""
+    _, full_label, subtree_ids = _build_org_helpers(db)
+    if db.query(Course).count() == 0:
+        existing_tasks = db.query(TeachingTask).all()
+        seen_codes: dict[str, Course] = {}
+        for t in existing_tasks:
+            code = (t.course_code or "").strip()
+            if not code:
+                continue
+            if code not in seen_codes:
+                c = Course(
+                    owner_org_id=t.org_node_id,
+                    course_code=code,
+                    course_name=t.course_name,
+                    course_category=t.course_category or "THEORY",
+                    required_room_type=t.required_room_type or "NORMAL",
+                    default_weekly_sessions=t.weekly_sessions or 2,
+                    default_total_hours=int(getattr(t, "total_hours", None) or (t.weekly_sessions or 2) * 16),
+                    allow_combined=True,
+                    is_active=True,
+                )
+                db.add(c)
+                db.flush()
+                seen_codes[code] = c
+            if t.course_id is None:
+                t.course_id = seen_codes[code].id
+        if seen_codes:
+            db.commit()
     q = db.query(Course).filter(Course.is_active.is_(True))
     if owner_org_id is not None:
-        q = q.filter(Course.owner_org_id == owner_org_id)
-    rows = q.order_by(Course.course_code).all()
-    return [
-        {
-            "id": c.id,
-            "owner_org_id": c.owner_org_id,
-            "course_code": c.course_code,
-            "course_name": c.course_name,
-            "course_category": c.course_category,
-            "required_room_type": c.required_room_type,
-            "default_weekly_sessions": c.default_weekly_sessions,
-            "default_total_hours": int(getattr(c, "default_total_hours", 32) or 32),
-            "allow_combined": c.allow_combined,
-        }
-        for c in rows
-    ]
+        q = q.filter(Course.owner_org_id.in_(subtree_ids(owner_org_id)))
+    rows = q.order_by(Course.owner_org_id, Course.course_code).all()
+    return [_serialize_course(c, full_label) for c in rows]
 
 
 @router.post("/courses")
@@ -119,75 +246,64 @@ def create_course(
     db.add(row)
     db.commit()
     db.refresh(row)
-    return {
-        "id": row.id,
-        "owner_org_id": row.owner_org_id,
-        "course_code": row.course_code,
-        "course_name": row.course_name,
-        "course_category": row.course_category,
-        "required_room_type": row.required_room_type,
-        "default_weekly_sessions": row.default_weekly_sessions,
-        "default_total_hours": row.default_total_hours,
-        "allow_combined": row.allow_combined,
-    }
+    _, full_label, _ = _build_org_helpers(db)
+    return _serialize_course(row, full_label)
+
+
+@router.put("/courses/{course_id}")
+def update_course(
+    course_id: int,
+    payload: CourseUpdateIn,
+    db: Session = Depends(get_db),
+    current_user: Optional[SysUser] = Depends(get_optional_current_user),
+):
+    """V2.1 点击课程名称查看详情并就地修改课程全部属性。"""
+    row = db.query(Course).filter(Course.id == course_id, Course.is_active.is_(True)).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="课程不存在")
+    assert_org_subtree_access(db, current_user, row.owner_org_id)
+    data = payload.model_dump(exclude_unset=True)
+    if "owner_org_id" in data and data["owner_org_id"] is not None:
+        assert_org_subtree_access(db, current_user, data["owner_org_id"])
+    for k, v in data.items():
+        if v is not None:
+            setattr(row, k, v.strip() if isinstance(v, str) else v)
+    db.commit()
+    db.refresh(row)
+    _, full_label, _ = _build_org_helpers(db)
+    return _serialize_course(row, full_label)
 
 
 @router.delete("/courses/{course_id}")
-def delete_course(course_id: int, db: Session = Depends(get_db)):
+def delete_course(
+    course_id: int,
+    db: Session = Depends(get_db),
+    current_user: Optional[SysUser] = Depends(get_optional_current_user),
+):
     row = db.query(Course).filter(Course.id == course_id).first()
     if row is None:
         raise HTTPException(status_code=404, detail="课程不存在")
+    assert_org_subtree_access(db, current_user, row.owner_org_id)
     row.is_active = False
     db.commit()
     return {"deleted": True, "id": course_id}
 
 
-def _serialize_task(t: TeachingTask, teacher_map: dict, cohort_map: dict) -> dict:
-    cids = list(t.cohort_ids or [])
-    c_names = [cohort_map[cid].cohort_name for cid in cids if cid in cohort_map]
-    teacher = teacher_map.get(t.teacher_id)
-    eff_mask = t.week_mask if t.week_mask is not None else build_week_mask(t.start_week, t.end_week, t.week_type)
-    eff_weeks = len(mask_to_weeks(eff_mask))
-    planned_actual_hours = eff_weeks * int(t.weekly_sessions or 1) * 2
-    target_hours = getattr(t, "total_hours", None)
-    return {
-        "id": t.id,
-        "semester_id": t.semester_id,
-        "org_node_id": t.org_node_id,
-        "course_id": t.course_id,
-        "course_code": t.course_code,
-        "course_name": t.course_name,
-        "course_category": t.course_category,
-        "required_room_type": t.required_room_type,
-        "teacher_id": t.teacher_id,
-        "teacher_name": teacher.real_name if teacher else f"教师#{t.teacher_id}",
-        "cohort_ids": cids,
-        "cohort_names": c_names,
-        "is_combined": len(cids) >= 2,
-        "weekly_sessions": t.weekly_sessions,
-        "total_hours": target_hours,
-        "planned_actual_hours": planned_actual_hours,
-        "hours_sufficient": (target_hours is None) or (planned_actual_hours >= target_hours),
-        "effective_weeks_label": mask_to_label(eff_mask),
-        "prefer_consecutive": bool(getattr(t, "prefer_consecutive", False)),
-        "week_type": t.week_type,
-        "start_week": t.start_week,
-        "end_week": t.end_week,
-        "total_students": t.total_students,
-        "is_locked": t.is_locked,
-    }
-
-
 @router.get("/tasks")
 def list_teaching_tasks(
     semester_id: Optional[int] = Query(None),
+    org_node_id: Optional[int] = Query(None),
     cohort_id: Optional[int] = Query(None),
     teacher_id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
 ):
+    """V2.1 支持按组织架构子树分级筛选开课任务。"""
+    _, full_label, subtree_ids = _build_org_helpers(db)
     q = db.query(TeachingTask)
     if semester_id is not None:
         q = q.filter(TeachingTask.semester_id == semester_id)
+    if org_node_id is not None:
+        q = q.filter(TeachingTask.org_node_id.in_(subtree_ids(org_node_id)))
     if teacher_id is not None:
         q = q.filter(TeachingTask.teacher_id == teacher_id)
     rows = q.order_by(TeachingTask.id.desc()).all()
@@ -196,7 +312,7 @@ def list_teaching_tasks(
 
     teacher_map = {u.id: u for u in db.query(SysUser).all()}
     cohort_map = {c.id: c for c in db.query(StudentCohort).all()}
-    return [_serialize_task(r, teacher_map, cohort_map) for r in rows]
+    return [_serialize_task(r, teacher_map, cohort_map, full_label) for r in rows]
 
 
 @router.post("/tasks")
@@ -238,7 +354,7 @@ def create_teaching_task(
     )
     auto_students = sum(int(c.student_count or 40) for c in cohorts)
     total_students = payload.total_students if payload.total_students is not None else auto_students
-    org_node_id = payload.org_node_id or cohorts[0].org_node_id
+    org_node_id = payload.org_node_id or (course.owner_org_id if course else cohorts[0].org_node_id)
     sorted_cids = sorted(set(payload.cohort_ids))
 
     assert_org_subtree_access(db, current_user, org_node_id)
@@ -270,7 +386,47 @@ def create_teaching_task(
     db.add(task)
     db.commit()
     db.refresh(task)
-    return _serialize_task(task, {teacher.id: teacher}, {c.id: c for c in cohorts})
+    _, full_label, _ = _build_org_helpers(db)
+    return _serialize_task(task, {teacher.id: teacher}, {c.id: c for c in cohorts}, full_label)
+
+
+@router.put("/tasks/{task_id}")
+def update_teaching_task(
+    task_id: int,
+    payload: TeachingTaskUpdateIn,
+    db: Session = Depends(get_db),
+    current_user: Optional[SysUser] = Depends(get_optional_current_user),
+):
+    """V2.1 修改开课任务的匹配班级/教师/总学时（选多个班自动合班并重算人数与实训周顺延）。"""
+    task = db.query(TeachingTask).filter(TeachingTask.id == task_id).first()
+    if task is None:
+        raise HTTPException(status_code=404, detail="教学任务不存在")
+    assert_org_subtree_access(db, current_user, task.org_node_id)
+
+    data = payload.model_dump(exclude_unset=True)
+    if "cohort_ids" in data and data["cohort_ids"]:
+        sorted_cids = sorted(set(data["cohort_ids"]))
+        cohorts = db.query(StudentCohort).filter(StudentCohort.id.in_(sorted_cids)).all()
+        if len(cohorts) != len(sorted_cids):
+            raise HTTPException(status_code=400, detail="包含无效的班级 ID")
+        task.cohort_ids = sorted_cids
+        task.total_students = sum(int(c.student_count or 40) for c in cohorts)
+    for field in ("teacher_id", "required_room_type", "weekly_sessions", "total_hours", "prefer_consecutive", "start_week", "end_week"):
+        if field in data and data[field] is not None:
+            setattr(task, field, data[field])
+
+    blocked_mask = _get_union_blocked_mask(db, task.semester_id, list(task.cohort_ids or []))
+    eff_mask, _, _ = fit_week_mask_to_hours(
+        task.start_week, task.end_week, task.week_type, blocked_mask, task.total_hours, task.weekly_sessions
+    )
+    task.week_mask = eff_mask
+    db.commit()
+    db.refresh(task)
+
+    _, full_label, _ = _build_org_helpers(db)
+    teacher_map = {u.id: u for u in db.query(SysUser).filter(SysUser.id == task.teacher_id).all()}
+    cohort_map = {c.id: c for c in db.query(StudentCohort).filter(StudentCohort.id.in_(task.cohort_ids or [])).all()}
+    return _serialize_task(task, teacher_map, cohort_map, full_label)
 
 
 @router.post("/tasks/merge")
@@ -278,18 +434,14 @@ def merge_tasks_into_combined(payload: MergeTasksIn, db: Session = Depends(get_d
     tasks = db.query(TeachingTask).filter(TeachingTask.id.in_(payload.task_ids)).all()
     if len(tasks) < 2:
         raise HTTPException(status_code=400, detail="请至少选择 2 条教学任务进行合班")
-
-    course_codes = {t.course_code for t in tasks}
-    if len(course_codes) > 1:
+    if len({t.course_code for t in tasks}) > 1:
         raise HTTPException(status_code=400, detail="只能对同一门课程的任务执行合班合并")
 
     base = tasks[0]
     merged_cohorts = sorted({cid for t in tasks for cid in (t.cohort_ids or [])})
     cohort_rows = db.query(StudentCohort).filter(StudentCohort.id.in_(merged_cohorts)).all()
-    total_students = sum(int(c.student_count or 40) for c in cohort_rows)
-
     base.cohort_ids = merged_cohorts
-    base.total_students = total_students
+    base.total_students = sum(int(c.student_count or 40) for c in cohort_rows)
     if payload.teacher_id is not None:
         base.teacher_id = payload.teacher_id
     if payload.required_room_type is not None:
@@ -303,12 +455,11 @@ def merge_tasks_into_combined(payload: MergeTasksIn, db: Session = Depends(get_d
 
     for extra in tasks[1:]:
         db.delete(extra)
-
     db.commit()
     db.refresh(base)
+    _, full_label, _ = _build_org_helpers(db)
     teacher_map = {u.id: u for u in db.query(SysUser).filter(SysUser.id == base.teacher_id).all()}
-    cohort_map = {c.id: c for c in cohort_rows}
-    return _serialize_task(base, teacher_map, cohort_map)
+    return _serialize_task(base, teacher_map, {c.id: c for c in cohort_rows}, full_label)
 
 
 @router.delete("/tasks/{task_id}")
@@ -366,18 +517,12 @@ def get_teacher_workload(semester_id: Optional[int] = Query(None), db: Session =
     return result
 
 
-class CloneSemesterTasksIn(BaseModel):
-    source_semester_id: int
-    target_semester_id: int
-
-
 @router.post("/tasks/clone-semester")
 def clone_semester_tasks(
     payload: CloneSemesterTasksIn,
     db: Session = Depends(get_db),
     current_user: Optional[SysUser] = Depends(get_optional_current_user),
 ):
-    """V1.8 历史学期一键结转复用：将源学期开课任务批量克隆至目标学期（自动去重并重新适配目标学期实训周）。"""
     if payload.source_semester_id == payload.target_semester_id:
         raise HTTPException(status_code=400, detail="源学期与目标学期不能相同")
     target_sem = db.query(Semester).filter(Semester.id == payload.target_semester_id).first()
