@@ -1,9 +1,10 @@
 <template>
   <div class="split-layout">
     <el-card shadow="never" class="sub-nav">
-      <div class="sub-title">按组织架构筛选（院 / 系 / 专业）</div>
-      <div class="sub-tip">选中校级看全部，选中专业/教研室仅看本级</div>
+      <div class="sub-title">组织架构二级导航</div>
+      <div class="sub-tip">选校级看全部，选院/系/专业看对应级</div>
       <el-tree
+        v-if="orgTree.length"
         :data="orgTree"
         node-key="id"
         default-expand-all
@@ -12,103 +13,105 @@
         :props="{ label: 'node_name', children: 'children' }"
         @node-click="onSelectOrgNode"
       />
+      <el-empty v-else description="暂无组织节点" :image-size="48" />
     </el-card>
 
     <el-card shadow="never" class="sub-main">
       <div class="scope-bar">
-        <div>
+        <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap">
+          <strong>{{ mode === "tasks" ? "本学期班级开课匹配" : "课程库管理" }}</strong>
           <el-tag type="primary" size="small">当前范围：{{ activeOrgName }}</el-tag>
-          <span class="muted" style="margin-left: 8px">点击课程名称可直接查看详细内容并修改</span>
+          <span class="muted">点击课程名称即可查看详细信息并修改</span>
         </div>
         <div style="display: flex; gap: 8px">
-          <el-button size="small" @click="cloneDialog = true">历史学期复用</el-button>
-          <el-button size="small" type="success" @click="openCreateCourse">+ 新增课程</el-button>
-          <el-button size="small" type="primary" @click="openCreateTask">+ 课程匹配班级开课</el-button>
+          <el-button v-if="mode === 'tasks'" size="small" @click="cloneDialog = true">历史学期复用</el-button>
+          <el-button v-if="mode === 'courses'" size="small" type="primary" @click="openCreateCourse">+ 新增课程</el-button>
+          <el-button v-if="mode === 'tasks'" size="small" type="primary" @click="openCreateTask">+ 课程匹配班级开课</el-button>
         </div>
       </div>
 
-      <el-tabs v-model="activeTab">
-        <el-tab-pane :label="`课程库 (${courses.length})`" name="courses">
-          <el-table :data="courses" size="small" border stripe>
-            <el-table-column prop="course_code" label="课程代码" width="110" />
-            <el-table-column label="课程名称（点击看详情/修改）" min-width="180">
-              <template #default="{ row }">
-                <el-button link type="primary" @click="openCourseDetail(row)">
-                  <strong>{{ row.course_name }}</strong>
-                </el-button>
-              </template>
-            </el-table-column>
-            <el-table-column prop="org_path_label" label="所属院 / 系 / 专业" min-width="190" />
-            <el-table-column prop="course_category" label="类别" width="85" />
-            <el-table-column label="教室类型" width="110">
-              <template #default="{ row }">{{ roomTypeLabel(row.required_room_type) }}</template>
-            </el-table-column>
-            <el-table-column prop="default_total_hours" label="默认总学时" width="95" />
-            <el-table-column prop="default_weekly_sessions" label="周节次" width="75" />
-            <el-table-column label="允许合班" width="85">
-              <template #default="{ row }">
-                <el-tag size="small" :type="row.allow_combined ? 'success' : 'info'">
-                  {{ row.allow_combined ? "允许" : "仅单班" }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="120">
-              <template #default="{ row }">
-                <el-button link type="primary" size="small" @click="openCourseDetail(row)">详情/改</el-button>
-                <el-button link type="danger" size="small" @click="handleDeleteCourse(row.id)">删除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-tab-pane>
+      <!-- 视图 1：课程库管理 -->
+      <template v-if="mode === 'courses'">
+        <el-table :data="courses" size="small" border stripe>
+          <el-table-column prop="course_code" label="课程代码" width="110" />
+          <el-table-column label="课程名称（点击看详情/修改）" min-width="180">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="openCourseDetail(row)">
+                <strong>{{ row.course_name }}</strong>
+              </el-button>
+            </template>
+          </el-table-column>
+          <el-table-column prop="org_path_label" label="所属院 / 系 / 专业" min-width="200" />
+          <el-table-column prop="course_category" label="类别" width="85" />
+          <el-table-column label="教室类型" width="110">
+            <template #default="{ row }">{{ roomTypeLabel(row.required_room_type) }}</template>
+          </el-table-column>
+          <el-table-column prop="default_total_hours" label="总学时" width="80" />
+          <el-table-column prop="default_weekly_sessions" label="周节次" width="75" />
+          <el-table-column label="合班" width="80">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.allow_combined ? 'success' : 'info'">
+                {{ row.allow_combined ? "允许" : "单班" }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="120">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click="openCourseDetail(row)">详情/改</el-button>
+              <el-button link type="danger" size="small" @click="handleDeleteCourse(row.id)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </template>
 
-        <el-tab-pane :label="`本学期开课与班级匹配 (${tasks.length})`" name="tasks">
-          <div class="bar-sub">
-            <el-select v-model="filterCohortId" size="small" clearable placeholder="按上课班级筛选" style="width: 190px" @change="loadData">
-              <el-option v-for="c in cohorts" :key="c.id" :label="`${c.cohort_name} (${c.student_count}人)`" :value="c.id" />
-            </el-select>
-            <span class="muted">匹配多个班级时系统自动识别为合班课（无需单独合班操作）</span>
-          </div>
+      <!-- 视图 2：班级开课匹配（多选班级自动合班） -->
+      <template v-else>
+        <div class="bar-sub">
+          <el-select v-model="filterCohortId" size="small" clearable placeholder="按上课班级筛选" style="width: 190px" @change="loadData">
+            <el-option v-for="c in cohorts" :key="c.id" :label="`${c.cohort_name} (${c.student_count}人)`" :value="c.id" />
+          </el-select>
+          <span class="muted">在匹配班级时选 ≥2 个班即自动合班，无需单独合班操作</span>
+        </div>
 
-          <el-table :data="tasks" size="small" border stripe>
-            <el-table-column label="课程名称" min-width="150">
-              <template #default="{ row }">
-                <el-button link type="primary" @click="openCourseById(row.course_id)">
-                  <strong>{{ row.course_name }}</strong>
-                </el-button>
-                <span class="muted"> ({{ row.course_code }})</span>
-              </template>
-            </el-table-column>
-            <el-table-column prop="org_path_label" label="所属院 / 系 / 专业" min-width="170" />
-            <el-table-column label="匹配班级（多选自动合班）" min-width="200">
-              <template #default="{ row }">
-                <el-tag :type="row.is_combined ? 'warning' : 'success'" size="small" style="margin-right: 6px">
-                  {{ row.is_combined ? "自动合班" : "单班" }}
-                </el-tag>
-                <span>{{ row.cohort_names.join(" + ") }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column prop="total_students" label="人数" width="68" />
-            <el-table-column prop="teacher_name" label="任课教师" width="95" />
-            <el-table-column label="学期总课时与有效周" min-width="175">
-              <template #default="{ row }">
-                <el-tag size="small" :type="row.hours_sufficient === false ? 'danger' : 'success'" style="margin-right: 4px">
-                  {{ row.planned_actual_hours || 0 }}/{{ row.total_hours || "-" }}学时
-                </el-tag>
-                <span class="muted">{{ row.effective_weeks_label || `${row.start_week}-${row.end_week}周` }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="115">
-              <template #default="{ row }">
-                <el-button link type="primary" size="small" @click="openEditTask(row)">调班/改</el-button>
-                <el-button link type="danger" size="small" @click="handleDeleteTask(row.id)">删除</el-button>
-              </template>
-            </el-table-column>
-          </el-table>
-        </el-tab-pane>
-      </el-tabs>
+        <el-table :data="tasks" size="small" border stripe>
+          <el-table-column label="课程名称" min-width="150">
+            <template #default="{ row }">
+              <el-button link type="primary" @click="openCourseById(row.course_id)">
+                <strong>{{ row.course_name }}</strong>
+              </el-button>
+              <span class="muted"> ({{ row.course_code }})</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="org_path_label" label="所属院 / 系 / 专业" min-width="180" />
+          <el-table-column label="匹配班级（多选自动合班）" min-width="200">
+            <template #default="{ row }">
+              <el-tag :type="row.is_combined ? 'warning' : 'success'" size="small" style="margin-right: 6px">
+                {{ row.is_combined ? "自动合班" : "单班" }}
+              </el-tag>
+              <span>{{ row.cohort_names.join(" + ") }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column prop="total_students" label="人数" width="68" />
+          <el-table-column prop="teacher_name" label="任课教师" width="95" />
+          <el-table-column label="学期总课时与有效周" min-width="175">
+            <template #default="{ row }">
+              <el-tag size="small" :type="row.hours_sufficient === false ? 'danger' : 'success'" style="margin-right: 4px">
+                {{ row.planned_actual_hours || 0 }}/{{ row.total_hours || "-" }}学时
+              </el-tag>
+              <span class="muted">{{ row.effective_weeks_label || `${row.start_week}-${row.end_week}周` }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="115">
+            <template #default="{ row }">
+              <el-button link type="primary" size="small" @click="openEditTask(row)">调班/改</el-button>
+              <el-button link type="danger" size="small" @click="handleDeleteTask(row.id)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </template>
     </el-card>
 
-    <!-- 课程详情与新增/修改弹窗 -->
+    <!-- 课程详细信息与修改弹窗 -->
     <el-dialog v-model="courseDialog" :title="editingCourseId ? '课程详细信息与修改' : '新增课程'" width="500px">
       <el-form :model="courseForm" label-width="104px" size="small">
         <el-form-item label="归属组织节点">
@@ -150,7 +153,7 @@
       </template>
     </el-dialog>
 
-    <!-- 课程匹配班级开课（多选班级自动合班）弹窗 -->
+    <!-- 课程匹配班级开课（多选自动合班）弹窗 -->
     <el-dialog v-model="taskDialog" :title="editingTaskId ? '修改开课班级与参数' : '课程匹配班级开课（多选自动合班）'" width="540px">
       <el-form :model="taskForm" label-width="96px" size="small">
         <el-form-item v-if="!editingTaskId" label="选择课程">
@@ -163,7 +166,7 @@
             <el-option v-for="c in cohorts" :key="c.id" :label="`${c.cohort_name} (${c.student_count}人)`" :value="c.id" />
           </el-select>
           <div v-if="taskForm.cohort_ids.length >= 2" style="margin-top: 6px">
-            <el-tag type="warning" size="small">已自动识别为合班课（共 {{ selectedStudentsCount }} 人，排课将自动匹配大容量流动教室）</el-tag>
+            <el-tag type="warning" size="small">已自动识别为合班课（共 {{ selectedStudentsCount }} 人，排课自动走大容量流动教室）</el-tag>
           </div>
         </el-form-item>
         <el-form-item label="任课教师">
@@ -242,10 +245,11 @@ import {
   type TeachingTaskItem,
 } from "../api/client";
 
-const activeTab = ref("courses");
+withDefaults(defineProps<{ mode?: "courses" | "tasks" }>(), { mode: "courses" });
+
 const orgTree = ref<OrgNodeTreeItem[]>([]);
 const selectedOrgId = ref<number | undefined>(undefined);
-const activeOrgName = ref("全校（全部课程）");
+const activeOrgName = ref("全校（全部）");
 
 const courses = ref<CourseItem[]>([]);
 const tasks = ref<TeachingTaskItem[]>([]);
@@ -306,32 +310,34 @@ async function onSelectOrgNode(node: OrgNodeTreeItem) {
 }
 
 async function loadData() {
-  const [cList, tList] = await Promise.all([
+  const [cRes, tRes] = await Promise.allSettled([
     fetchCourses(selectedOrgId.value),
     fetchTeachingTasks({
       org_node_id: selectedOrgId.value,
       cohort_id: filterCohortId.value,
     }),
   ]);
-  courses.value = cList;
-  tasks.value = tList;
+  if (cRes.status === "fulfilled") courses.value = cRes.value;
+  if (tRes.status === "fulfilled") tasks.value = tRes.value;
 }
 
 async function loadBase() {
-  const [tree, cohortRes, teacherRes, semRes] = await Promise.all([
+  const [treeRes, cohortRes, teacherRes, semRes] = await Promise.allSettled([
     fetchOrgTree(),
     apiClient.get("/resources/cohorts"),
     apiClient.get("/resources/teachers"),
     apiClient.get("/resources/semesters"),
   ]);
-  orgTree.value = tree;
-  cohorts.value = cohortRes.data || [];
-  teachers.value = teacherRes.data || [];
-  semesters.value = semRes.data || [];
-  if (tree[0]) {
-    selectedOrgId.value = tree[0].id;
-    activeOrgName.value = `${tree[0].node_name}（全部）`;
+  if (treeRes.status === "fulfilled") {
+    orgTree.value = treeRes.value || [];
+    if (orgTree.value[0]) {
+      selectedOrgId.value = orgTree.value[0].id;
+      activeOrgName.value = `${orgTree.value[0].node_name}（全部）`;
+    }
   }
+  if (cohortRes.status === "fulfilled") cohorts.value = cohortRes.value.data || [];
+  if (teacherRes.status === "fulfilled") teachers.value = teacherRes.value.data || [];
+  if (semRes.status === "fulfilled") semesters.value = semRes.value.data || [];
   await loadData();
 }
 
@@ -463,7 +469,6 @@ async function handleSaveTask() {
       ElMessage.success(taskForm.cohort_ids.length >= 2 ? "已自动创建合班开课任务" : "已创建单班开课任务");
     }
     taskDialog.value = false;
-    activeTab.value = "tasks";
     await loadData();
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.detail || "保存失败");
@@ -496,7 +501,7 @@ onMounted(loadBase);
 .sub-main { flex: 1; min-width: 0; }
 .sub-title { font-weight: 600; font-size: 13px; margin-bottom: 4px; }
 .sub-tip { font-size: 11px; color: #64748b; margin-bottom: 10px; }
-.scope-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px; }
+.scope-bar { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; flex-wrap: wrap; gap: 8px; }
 .bar-sub { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
 .muted { color: #64748b; font-size: 12px; }
 </style>

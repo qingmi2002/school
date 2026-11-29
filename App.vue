@@ -12,7 +12,7 @@
       <div class="h-right">
         <el-badge :is-dot="Boolean(versionInfo?.has_update)">
           <el-button size="small" link style="color: #e2e8f0" @click="upgradeDialogVisible = true">
-            {{ versionInfo?.has_update ? `新版本 ${versionInfo.latest_version}` : (versionInfo?.current_version || "v2.1.1") }}
+            {{ versionInfo?.has_update ? `新版本 ${versionInfo.latest_version}` : (versionInfo?.current_version || "v2.1.2") }}
           </el-button>
         </el-badge>
         <span class="user-info">{{ currentUser.real_name }}（{{ currentUser.role_label }}）</span>
@@ -27,7 +27,11 @@
           <template v-if="isAdminRole">
             <el-menu-item index="workbench">排课工作台</el-menu-item>
             <el-menu-item index="master-dash">总课表看板</el-menu-item>
-            <el-menu-item index="curriculum">课程与开课</el-menu-item>
+            <el-sub-menu index="curriculum-group">
+              <template #title>课程与开课</template>
+              <el-menu-item index="curriculum-courses">课程库管理</el-menu-item>
+              <el-menu-item index="curriculum-tasks">班级开课匹配</el-menu-item>
+            </el-sub-menu>
             <el-menu-item index="teachers">教师管理</el-menu-item>
             <el-menu-item index="students">学生管理</el-menu-item>
             <el-menu-item index="cohorts">班级管理</el-menu-item>
@@ -41,7 +45,11 @@
             <el-menu-item index="my-overview">我的工作台</el-menu-item>
             <el-menu-item index="my-schedule">我的课表</el-menu-item>
             <el-menu-item index="teacher-grid">禁排填报</el-menu-item>
-            <el-menu-item index="curriculum">课程与开课</el-menu-item>
+            <el-sub-menu index="curriculum-group">
+              <template #title>课程与开课</template>
+              <el-menu-item index="curriculum-courses">课程库管理</el-menu-item>
+              <el-menu-item index="curriculum-tasks">班级开课匹配</el-menu-item>
+            </el-sub-menu>
             <el-menu-item index="teachers">本组教师</el-menu-item>
             <el-menu-item index="workbench">排课工作台</el-menu-item>
             <el-menu-item index="free-rooms">空教室查询</el-menu-item>
@@ -63,7 +71,7 @@
       <el-main class="erp-main">
         <ScheduleWorkbench v-if="activeMenu === 'workbench'" />
         <MasterTimetableDashboard v-else-if="activeMenu === 'master-dash'" />
-        <CurriculumTaskView v-else-if="activeMenu === 'curriculum'" />
+        <CurriculumTaskView v-else-if="activeMenu === 'curriculum-courses' || activeMenu === 'curriculum-tasks'" :mode="activeMenu === 'curriculum-tasks' ? 'tasks' : 'courses'" />
         <TeacherManageView v-else-if="activeMenu === 'teachers'" />
         <StudentManageView v-else-if="activeMenu === 'students'" />
         <CohortManageView v-else-if="activeMenu === 'cohorts'" />
