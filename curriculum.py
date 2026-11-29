@@ -181,8 +181,34 @@ def list_courses(
     owner_org_id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
 ):
-    """V2.1 支持按组织架构子树分级筛选：选校看全校，选院/系看下属全部，选专业/教研室仅看本级。"""
+    """V2.1.2 支持按组织架构子树分级筛选；若老库 course 表为空则自动从已有教学任务同步生成课程库。"""
     _, full_label, subtree_ids = _build_org_helpers(db)
+    if db.query(Course).count() == 0:
+        existing_tasks = db.query(TeachingTask).all()
+        seen_codes: dict[str, Course] = {}
+        for t in existing_tasks:
+            code = (t.course_code or "").strip()
+            if not code:
+                continue
+            if code not in seen_codes:
+                c = Course(
+                    owner_org_id=t.org_node_id,
+                    course_code=code,
+                    course_name=t.course_name,
+                    course_category=t.course_category or "THEORY",
+                    required_room_type=t.required_room_type or "NORMAL",
+                    default_weekly_sessions=t.weekly_sessions or 2,
+                    default_total_hours=int(getattr(t, "total_hours", None) or (t.weekly_sessions or 2) * 16),
+                    allow_combined=True,
+                    is_active=True,
+                )
+                db.add(c)
+                db.flush()
+                seen_codes[code] = c
+            if t.course_id is None:
+                t.course_id = seen_codes[code].id
+        if seen_codes:
+            db.commit()
     q = db.query(Course).filter(Course.is_active.is_(True))
     if owner_org_id is not None:
         q = q.filter(Course.owner_org_id.in_(subtree_ids(owner_org_id)))

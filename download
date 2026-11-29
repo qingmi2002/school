@@ -1,9 +1,0 @@
-__pycache__/
-*.py[cod]
-.venv/
-.env
-node_modules/
-dist/
-.pytest_cache/
-*.log
-archive_staging/
