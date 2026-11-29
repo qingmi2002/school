@@ -316,6 +316,7 @@ export async function triggerArchivePlan(planId: number, vendor: string) {
 export interface CourseItem {
   id: number;
   owner_org_id: number;
+  org_path_label?: string;
   course_code: string;
   course_name: string;
   course_category: string;
@@ -329,6 +330,7 @@ export interface TeachingTaskItem {
   id: number;
   semester_id: number;
   org_node_id: number;
+  org_path_label?: string;
   course_id?: number | null;
   course_code: string;
   course_name: string;
@@ -365,12 +367,13 @@ export interface TeacherWorkloadItem {
   cohorts: string[];
 }
 
-export async function fetchCourses(): Promise<CourseItem[]> {
-  const { data } = await apiClient.get<CourseItem[]>("/curriculum/courses");
+export async function fetchCourses(ownerOrgId?: number): Promise<CourseItem[]> {
+  const { data } = await apiClient.get<CourseItem[]>("/curriculum/courses", { params: ownerOrgId ? { owner_org_id: ownerOrgId } : undefined });
   return data;
 }
 
 export async function createCourse(payload: {
+  owner_org_id?: number;
   course_code: string;
   course_name: string;
   course_category: string;
@@ -389,6 +392,7 @@ export async function deleteCourse(courseId: number) {
 
 export async function fetchTeachingTasks(params?: {
   semester_id?: number;
+  org_node_id?: number;
   cohort_id?: number;
   teacher_id?: number;
 }): Promise<TeachingTaskItem[]> {
@@ -610,5 +614,39 @@ export async function unbindOrgNodeManager(managerId: number) {
 
 export async function fetchMyPersonalOverview(): Promise<any> {
   const { data } = await apiClient.get("/auth/my-overview");
+  return data;
+}
+
+export async function updateCourse(
+  courseId: number,
+  payload: Partial<{
+    owner_org_id: number;
+    course_code: string;
+    course_name: string;
+    course_category: string;
+    required_room_type: string;
+    default_weekly_sessions: number;
+    default_total_hours: number;
+    allow_combined: boolean;
+  }>
+): Promise<CourseItem> {
+  const { data } = await apiClient.put<CourseItem>(`/curriculum/courses/${courseId}`, payload);
+  return data;
+}
+
+export async function updateTeachingTask(
+  taskId: number,
+  payload: Partial<{
+    teacher_id: number;
+    cohort_ids: number[];
+    required_room_type: string;
+    weekly_sessions: number;
+    total_hours: number;
+    prefer_consecutive: boolean;
+    start_week: number;
+    end_week: number;
+  }>
+): Promise<TeachingTaskItem> {
+  const { data } = await apiClient.put<TeachingTaskItem>(`/curriculum/tasks/${taskId}`, payload);
   return data;
 }
