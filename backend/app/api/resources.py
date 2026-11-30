@@ -148,21 +148,106 @@ class TeacherCreate(BaseModel):
     password: str = "123456"
 
 
+class TeacherUpdate(BaseModel):
+    real_name: Optional[str] = None
+    org_node_id: Optional[int] = None
+    role_code: Optional[str] = None
+    teacher_priority: Optional[int] = None
+
+
 class TeacherOut(BaseModel):
     id: int
     username: str
     real_name: str
     org_node_id: int
+    org_path_label: str = ""
     role_code: str = "TEACHER"
     teacher_priority: int = 1
+    unavail_count: int = 0
+    task_count: int = 0
+    total_weekly_sessions: int = 0
+    total_semester_hours: int = 0
+
+
+def _build_org_path_and_subtree(db: Session):
+    nodes = db.query(OrgNode).all()
+    node_map = {n.id: n for n in nodes}
+
+    def full_label(oid: int) -> str:
+        parts = []
+        cur = node_map.get(oid)
+        seen = set()
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
+            parts.append(cur.node_name)
+            cur = node_map.get(cur.parent_id) if cur.parent_id else None
+        parts.reverse()
+        return " / ".join(parts[1:]) if len(parts) >= 3 else " / ".join(parts)
+
+    def subtree_ids(oid: int) -> set[int]:
+        root = node_map.get(oid)
+        if root is None:
+            return {oid}
+        return {n.id for n in nodes if n.tree_path.startswith(root.tree_path)}
+
+    return full_label, subtree_ids
+
+
+def _serialize_teacher(db: Session, u: SysUser, full_label, unavail_counts: dict, task_stats: dict) -> TeacherOut:
+    tc, tw, th = task_stats.get(u.id, (0, 0, 0))
+    return TeacherOut(
+        id=u.id,
+        username=u.username,
+        real_name=u.real_name,
+        org_node_id=u.org_node_id,
+        org_path_label=full_label(u.org_node_id),
+        role_code=u.role_code,
+        teacher_priority=int(getattr(u, "teacher_priority", 1) or 1),
+        unavail_count=unavail_counts.get(u.id, 0),
+        task_count=tc,
+        total_weekly_sessions=tw,
+        total_semester_hours=th,
+    )
 
 
 @router.get("/teachers", response_model=List[TeacherOut])
-def list_teachers(org_node_id: Optional[int] = Query(None), db: Session = Depends(get_db)):
+def list_teachers(
+    org_node_id: Optional[int] = Query(None),
+    semester_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+):
+    from app.core.week_mask import build_week_mask, mask_to_weeks
+    from app.models import TeacherUnavailable, TeachingTask
+
+    full_label, subtree_ids = _build_org_path_and_subtree(db)
     q = db.query(SysUser).filter(SysUser.role_code.in_(["TEACHER", "TEACHING_LEAD"]), SysUser.is_active.is_(True))
     if org_node_id is not None:
-        q = q.filter(SysUser.org_node_id == org_node_id)
-    return [TeacherOut(id=u.id, username=u.username, real_name=u.real_name, org_node_id=u.org_node_id, role_code=u.role_code, teacher_priority=int(getattr(u, "teacher_priority", 1) or 1)) for u in q.order_by(SysUser.id).all()]
+        q = q.filter(SysUser.org_node_id.in_(subtree_ids(org_node_id)))
+    teachers = q.order_by(SysUser.org_node_id, SysUser.id).all()
+
+    sem = (
+        db.query(Semester).filter(Semester.id == semester_id).first()
+        if semester_id
+        else db.query(Semester).filter(Semester.is_current.is_(True)).first() or db.query(Semester).first()
+    )
+    unavail_counts: dict[int, int] = {}
+    uq = db.query(TeacherUnavailable)
+    if sem is not None:
+        uq = uq.filter(TeacherUnavailable.semester_id == sem.id)
+    for r in uq.all():
+        unavail_counts[r.teacher_id] = unavail_counts.get(r.teacher_id, 0) + 1
+
+    task_stats: dict[int, tuple[int, int, int]] = {}
+    tq = db.query(TeachingTask)
+    if sem is not None:
+        tq = tq.filter(TeachingTask.semester_id == sem.id)
+    for t in tq.all():
+        c0, w0, h0 = task_stats.get(t.teacher_id, (0, 0, 0))
+        eff_mask = t.week_mask if t.week_mask is not None else build_week_mask(t.start_week, t.end_week, t.week_type)
+        hrs = len(mask_to_weeks(eff_mask)) * int(t.weekly_sessions or 1) * 2
+        task_stats[t.teacher_id] = (c0 + 1, w0 + int(t.weekly_sessions or 0), h0 + hrs)
+
+    return [_serialize_teacher(db, u, full_label, unavail_counts, task_stats) for u in teachers]
 
 
 @router.post("/teachers", response_model=TeacherOut)
@@ -173,11 +258,47 @@ def create_teacher(
 ):
     assert_org_subtree_access(db, current_user, payload.org_node_id)
     role = payload.role_code if payload.role_code in ("TEACHER", "TEACHING_LEAD") else "TEACHER"
-    u = SysUser(username=payload.username, real_name=payload.real_name, org_node_id=payload.org_node_id, role_code=role, teacher_priority=payload.teacher_priority, password_hash=hash_password(payload.password))
+    u = SysUser(
+        username=payload.username.strip(),
+        real_name=payload.real_name.strip(),
+        org_node_id=payload.org_node_id,
+        role_code=role,
+        teacher_priority=payload.teacher_priority,
+        password_hash=hash_password(payload.password),
+    )
     db.add(u)
     db.commit()
     db.refresh(u)
-    return TeacherOut(id=u.id, username=u.username, real_name=u.real_name, org_node_id=u.org_node_id, role_code=u.role_code, teacher_priority=int(getattr(u, "teacher_priority", 1) or 1))
+    full_label, _ = _build_org_path_and_subtree(db)
+    return _serialize_teacher(db, u, full_label, {}, {})
+
+
+@router.put("/teachers/{teacher_id}", response_model=TeacherOut)
+def update_teacher(
+    teacher_id: int,
+    payload: TeacherUpdate,
+    db: Session = Depends(get_db),
+    current_user: Optional[SysUser] = Depends(get_optional_current_user),
+):
+    """V2.2 编辑教师档案、所属组织、权限级别与排课优先级。"""
+    u = db.query(SysUser).filter(SysUser.id == teacher_id, SysUser.role_code.in_(["TEACHER", "TEACHING_LEAD"])).first()
+    if u is None:
+        raise HTTPException(status_code=404, detail="教师不存在")
+    assert_org_subtree_access(db, current_user, u.org_node_id)
+    data = payload.model_dump(exclude_unset=True)
+    if "org_node_id" in data and data["org_node_id"] is not None:
+        assert_org_subtree_access(db, current_user, data["org_node_id"])
+        u.org_node_id = data["org_node_id"]
+    if "real_name" in data and data["real_name"]:
+        u.real_name = data["real_name"].strip()
+    if "role_code" in data and data["role_code"] in ("TEACHER", "TEACHING_LEAD"):
+        u.role_code = data["role_code"]
+    if "teacher_priority" in data and data["teacher_priority"] is not None:
+        u.teacher_priority = int(data["teacher_priority"])
+    db.commit()
+    db.refresh(u)
+    full_label, _ = _build_org_path_and_subtree(db)
+    return _serialize_teacher(db, u, full_label, {}, {})
 
 
 @router.delete("/teachers/{teacher_id}")
