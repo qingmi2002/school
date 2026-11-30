@@ -25,7 +25,14 @@
         </div>
         <div style="display: flex; gap: 8px">
           <el-button v-if="mode === 'tasks'" size="small" @click="cloneDialog = true">历史学期复用</el-button>
-          <el-button v-if="mode === 'courses'" size="small" type="primary" @click="openCreateCourse">+ 新增课程</el-button>
+          <template v-if="mode === 'courses'">
+            <el-button size="small" @click="downloadCourseTemplate">下载导入模板</el-button>
+            <el-upload :show-file-list="false" accept=".xlsx" :http-request="handleImportCourses">
+              <el-button size="small" type="warning">批量导入课程</el-button>
+            </el-upload>
+            <el-button size="small" @click="exportCoursesExcel">导出课程 Excel</el-button>
+            <el-button size="small" type="primary" @click="openCreateCourse">+ 新增课程</el-button>
+          </template>
           <el-button v-if="mode === 'tasks'" size="small" type="primary" @click="openCreateTask">+ 课程匹配班级开课</el-button>
         </div>
       </div>
@@ -339,6 +346,38 @@ async function loadBase() {
   if (teacherRes.status === "fulfilled") teachers.value = teacherRes.value.data || [];
   if (semRes.status === "fulfilled") semesters.value = semRes.value.data || [];
   await loadData();
+}
+
+async function _downloadAuthBlob(url: string, filename: string) {
+  const { data } = await apiClient.get(url, { responseType: "blob" });
+  const blobUrl = URL.createObjectURL(data);
+  const a = document.createElement("a");
+  a.href = blobUrl;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(blobUrl);
+}
+
+async function downloadCourseTemplate() {
+  await _downloadAuthBlob("/curriculum/courses/template", "课程库批量导入模板.xlsx");
+}
+
+async function exportCoursesExcel() {
+  const q = selectedOrgId.value ? `?owner_org_id=${selectedOrgId.value}` : "";
+  await _downloadAuthBlob(`/curriculum/courses/export${q}`, "课程库导出.xlsx");
+}
+
+async function handleImportCourses(opt: any) {
+  const fd = new FormData();
+  fd.append("file", opt.file);
+  try {
+    const q = selectedOrgId.value ? `?default_org_id=${selectedOrgId.value}` : "";
+    const { data } = await apiClient.post(`/curriculum/courses/import${q}`, fd);
+    ElMessage.success(`课程导入完成：新增 ${data.created_count} 门，更新 ${data.updated_count} 门${data.error_count ? `，跳过 ${data.error_count} 行` : ""}`);
+    await loadData();
+  } catch (err: any) {
+    ElMessage.error(err?.response?.data?.detail || "导入失败，请使用标准 .xlsx 模板");
+  }
 }
 
 function openCreateCourse() {
