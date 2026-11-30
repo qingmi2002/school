@@ -21,6 +21,7 @@ from app.importer.master_data_importer import build_master_data_template, import
 from app.models import (
     Building,
     Classroom,
+    OrgNode,
     SchedulePolicyRule,
     Semester,
     StudentCohort,
