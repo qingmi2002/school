@@ -103,7 +103,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage } from "element-plus";
 import {
   apiClient,
@@ -132,6 +132,8 @@ const periods = [
   { value: 5, label: "9-10节" },
 ];
 
+const props = defineProps<{ teacherId?: number }>();
+const emit = defineEmits<{ (e: "saved"): void }>();
 const me = ref<UserProfile | null>(null);
 const semesterId = ref<number>(1);
 const selectedTeacherId = ref<number>(1);
@@ -153,7 +155,7 @@ function buildMask(s: number, e: number): number {
 const isAdmin = computed(() =>
   Boolean(me.value && ["SUPER_ADMIN", "COLLEGE_SCHEDULER", "DEPT_SCHEDULER", "MAJOR_SCHEDULER"].includes(me.value.role_code))
 );
-const canSwitchTeacher = computed(() => Boolean(isAdmin.value || me.value?.role_code === "TEACHING_LEAD"));
+const canSwitchTeacher = computed(() => !props.teacherId && Boolean(isAdmin.value || me.value?.role_code === "TEACHING_LEAD"));
 
 function slotId(day: number, period: number): number {
   return (day - 1) * 5 + period;
@@ -225,12 +227,20 @@ async function handleSubmit(): Promise<void> {
   try {
     await saveTeacherUnavailableGrid(semesterId.value, selectedTeacherId.value, slots);
     ElMessage.success(`已提交 ${slots.length} 个禁排/偏好时段`);
+    emit("saved");
   } catch (err: any) {
     ElMessage.error(err?.response?.data?.detail || "提交失败，请检查权限或填报窗口状态");
   } finally {
     saving.value = false;
   }
 }
+
+watch(() => props.teacherId, async (tid) => {
+  if (tid) {
+    selectedTeacherId.value = tid;
+    await loadSavedGrid();
+  }
+});
 
 onMounted(async () => {
   try {
@@ -245,7 +255,9 @@ onMounted(async () => {
     const cur = sems.find((s: any) => s.is_current) || sems[0];
     if (cur) semesterId.value = cur.id;
 
-    if (canSwitchTeacher.value) {
+    if (props.teacherId) {
+      selectedTeacherId.value = props.teacherId;
+    } else if (canSwitchTeacher.value) {
       const tRes = await apiClient.get("/resources/teachers");
       teachers.value = tRes.data || [];
       selectedTeacherId.value = teachers.value[0]?.id || profile.id;

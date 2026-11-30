@@ -30,8 +30,13 @@ export interface TeacherItem {
   username: string;
   real_name: string;
   org_node_id: number;
+  org_path_label?: string;
   role_code?: string;
   teacher_priority?: number;
+  unavail_count?: number;
+  task_count?: number;
+  total_weekly_sessions?: number;
+  total_semester_hours?: number;
 }
 
 export interface CohortItem {
@@ -105,7 +110,8 @@ export const renameOrgNodeApi = async (id: number, node_name: string) =>
   (await apiClient.patch(`/org/nodes/${id}`, { node_name })).data;
 export const deleteOrgNodeApi = async (id: number) => apiClient.delete(`/org/nodes/${id}`);
 
-export const getTeachers = async () => (await apiClient.get<TeacherItem[]>("/resources/teachers")).data;
+export const getTeachers = async (orgNodeId?: number) => (await apiClient.get<TeacherItem[]>("/resources/teachers", { params: orgNodeId ? { org_node_id: orgNodeId } : undefined })).data;
+export const updateTeacher = async (id: number, p: Partial<{ real_name: string; org_node_id: number; role_code: string; teacher_priority: number }>) => (await apiClient.put<TeacherItem>(`/resources/teachers/${id}`, p)).data;
 export const addTeacher = async (p: { username: string; real_name: string; org_node_id: number; role_code?: string; teacher_priority?: number }) => (await apiClient.post<TeacherItem>("/resources/teachers", p)).data;
 export const deleteTeacher = async (id: number) => apiClient.delete(`/resources/teachers/${id}`);
 
