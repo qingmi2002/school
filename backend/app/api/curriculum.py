@@ -2,7 +2,11 @@
 from collections import defaultdict
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from io import BytesIO
+from urllib.parse import quote
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from fastapi.responses import Response
+import openpyxl
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -580,3 +584,159 @@ def clone_semester_tasks(
         cloned += 1
     db.commit()
     return {"cloned_count": cloned, "skipped_count": skipped, "target_semester_id": target_sem.id}
+
+
+@router.get("/courses/template")
+def download_courses_import_template():
+    """V2.1.3 下载课程库集中导入标准 Excel 模板。"""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "课程库导入模板"
+    ws.append([
+        "课程代码*", "课程名称*", "所属院系/专业(编码或名称，留空默认当前节点)",
+        "课程类别(THEORY/LAB/MIXED)", "默认教室类型(NORMAL/LECTURE_HALL/COMPUTER_LAB/NETWORK_LAB/TRAINING_ROOM)",
+        "默认总学时", "默认周节次", "允许合班(是/否)",
+    ])
+    ws.append(["CS201", "数据结构", "软件工程专业", "THEORY", "NORMAL", 48, 2, "是"])
+    ws.append(["CS202", "Python程序设计上机", "软件工程专业", "LAB", "COMPUTER_LAB", 32, 2, "否"])
+    buf = BytesIO()
+    wb.save(buf)
+    fname = quote("课程库批量导入模板.xlsx")
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+    )
+
+
+@router.get("/courses/export")
+def export_courses_excel(
+    owner_org_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+):
+    """V2.1.3 按当前选中组织子树导出课程库 Excel。"""
+    _, full_label, subtree_ids = _build_org_helpers(db)
+    q = db.query(Course).filter(Course.is_active.is_(True))
+    if owner_org_id is not None:
+        q = q.filter(Course.owner_org_id.in_(subtree_ids(owner_org_id)))
+    rows = q.order_by(Course.owner_org_id, Course.course_code).all()
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "课程库导出"
+    ws.append(["课程代码", "课程名称", "所属院/系/专业", "课程类别", "默认教室类型", "默认总学时", "默认周节次", "允许合班"])
+    for c in rows:
+        ws.append([
+            c.course_code,
+            c.course_name,
+            full_label(c.owner_org_id),
+            c.course_category,
+            c.required_room_type,
+            int(getattr(c, "default_total_hours", 32) or 32),
+            c.default_weekly_sessions,
+            "是" if c.allow_combined else "否",
+        ])
+    buf = BytesIO()
+    wb.save(buf)
+    fname = quote("课程库导出.xlsx")
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{fname}"},
+    )
+
+
+@router.post("/courses/import")
+async def import_courses_excel(
+    file: UploadFile = File(...),
+    default_org_id: Optional[int] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: Optional[SysUser] = Depends(get_optional_current_user),
+):
+    """V2.1.3 课程库 Excel 集中批量导入（自动识别组织编码/名称、同代码幂等更新、逐行错误提示）。"""
+    raw = await file.read()
+    if file.filename and not file.filename.lower().endswith(".xlsx"):
+        raise HTTPException(status_code=400, detail="仅支持上传 .xlsx 格式文件")
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="上传文件超过 10MB 限制")
+    if len(raw) < 4 or raw[:4] != b"PK\x03\x04":
+        raise HTTPException(status_code=400, detail="文件内容不是合法的 .xlsx 文档")
+
+    wb = openpyxl.load_workbook(BytesIO(raw), data_only=True)
+    ws = wb.active
+    nodes = db.query(OrgNode).filter(OrgNode.is_active.is_(True)).all()
+    by_code = {n.node_code.strip(): n.id for n in nodes}
+    by_name = {n.node_name.strip(): n.id for n in nodes}
+    fallback_org = default_org_id or (nodes[0].id if nodes else None)
+    if fallback_org is None:
+        raise HTTPException(status_code=400, detail="请先初始化组织架构节点")
+
+    valid_cats = {"THEORY", "LAB", "MIXED"}
+    valid_rooms = {"NORMAL", "LECTURE_HALL", "COMPUTER_LAB", "NETWORK_LAB", "TRAINING_ROOM", "SPORTS"}
+    created = 0
+    updated = 0
+    errors: list[str] = []
+
+    for row_idx, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
+        if not row or not any(row):
+            continue
+        code = str(row[0] or "").strip()
+        name = str(row[1] or "").strip()
+        if not code or not name:
+            errors.append(f"第 {row_idx} 行缺少课程代码或课程名称，已跳过")
+            continue
+
+        org_hint = str(row[2] or "").strip() if len(row) > 2 else ""
+        org_id = by_code.get(org_hint) or by_name.get(org_hint) or fallback_org
+        try:
+            assert_org_subtree_access(db, current_user, org_id)
+        except HTTPException:
+            errors.append(f"第 {row_idx} 行课程 {code} 所属组织无权操作，已跳过")
+            continue
+
+        cat = str(row[3] or "THEORY").strip().upper() if len(row) > 3 else "THEORY"
+        if cat not in valid_cats:
+            cat = "THEORY"
+        rtype = str(row[4] or "NORMAL").strip().upper() if len(row) > 4 else "NORMAL"
+        if rtype not in valid_rooms:
+            rtype = "NORMAL"
+        try:
+            total_hours = int(row[5]) if len(row) > 5 and row[5] not in (None, "") else 32
+        except (TypeError, ValueError):
+            total_hours = 32
+        try:
+            weekly = int(row[6]) if len(row) > 6 and row[6] not in (None, "") else 2
+        except (TypeError, ValueError):
+            weekly = 2
+        allow_raw = str(row[7] if len(row) > 7 and row[7] is not None else "是").strip().lower()
+        allow_combined = allow_raw not in ("否", "false", "0", "no", "仅单班")
+
+        existing = db.query(Course).filter(Course.course_code == code).first()
+        if existing:
+            existing.owner_org_id = org_id
+            existing.course_name = name
+            existing.course_category = cat
+            existing.required_room_type = rtype
+            existing.default_total_hours = total_hours
+            existing.default_weekly_sessions = weekly
+            existing.allow_combined = allow_combined
+            existing.is_active = True
+            updated += 1
+        else:
+            db.add(
+                Course(
+                    owner_org_id=org_id,
+                    course_code=code,
+                    course_name=name,
+                    course_category=cat,
+                    required_room_type=rtype,
+                    default_total_hours=total_hours,
+                    default_weekly_sessions=weekly,
+                    allow_combined=allow_combined,
+                    is_active=True,
+                )
+            )
+            created += 1
+
+    db.commit()
+    return {"created_count": created, "updated_count": updated, "error_count": len(errors), "errors": errors[:20]}

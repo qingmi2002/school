@@ -81,3 +81,21 @@ def test_v2_1_org_subtree_courses_edit_and_auto_combined_task(client_and_db):
     assert tk["is_combined"] is False and tk["total_students"] == 45
     tk2 = client.put(f"/api/v1/curriculum/tasks/{tk['id']}", json={"cohort_ids": [c1.id, c2.id]}).json()
     assert tk2["is_combined"] is True and tk2["total_students"] == 88
+
+    # V2.1.3 课程库集中导入模板下载、批量导入（新增+覆盖更新）与导出验证
+    tpl = client.get("/api/v1/curriculum/courses/template")
+    assert tpl.status_code == 200 and tpl.content[:4] == b"PK\x03\x04"
+
+    imp1 = client.post(
+        f"/api/v1/curriculum/courses/import?default_org_id={major_a.id}",
+        files={"file": ("courses.xlsx", tpl.content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert imp1.status_code == 200 and imp1.json()["created_count"] == 2
+    imp2 = client.post(
+        f"/api/v1/curriculum/courses/import?default_org_id={major_a.id}",
+        files={"file": ("courses.xlsx", tpl.content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert imp2.status_code == 200 and imp2.json()["updated_count"] == 2
+
+    exp = client.get(f"/api/v1/curriculum/courses/export?owner_org_id={major_a.id}")
+    assert exp.status_code == 200 and exp.content[:4] == b"PK\x03\x04"
