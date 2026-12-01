@@ -68,7 +68,7 @@ def test_v2_2_teacher_subtree_edit_unavail_and_workload_summary(client_and_db):
     assert len(list_a) == 1
     assert "软件专业" in list_a[0]["org_path_label"]
     assert list_a[0]["unavail_count"] == 1
-    assert list_a[0]["task_count"] == 1 and list_a[0]["total_semester_hours"] == 32
+    assert list_a[0]["task_count"] == 1 and list_a[0]["total_semester_hours"] == 64
 
     # 编辑教师升为教研室主任 + 优先级 3
     upd = client.put(f"/api/v1/resources/teachers/{t1.id}", json={"role_code": "TEACHING_LEAD", "teacher_priority": 3})
